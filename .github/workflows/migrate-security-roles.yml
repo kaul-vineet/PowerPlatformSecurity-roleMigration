@@ -1,0 +1,76 @@
+name: Migrate Power Platform Security Roles
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_environment_url:
+        description: 'Source Dataverse environment URL (e.g. https://source-org.crm.dynamics.com)'
+        required: true
+        type: string
+      target_environment_url:
+        description: 'Target Dataverse environment URL (e.g. https://target-org.crm.dynamics.com)'
+        required: true
+        type: string
+      whatif:
+        description: 'Run in What-If mode (no changes applied)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+jobs:
+  migrate-security-roles:
+    name: Migrate Security Roles
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Export security roles from source environment
+        shell: pwsh
+        env:
+          ENVIRONMENT_URL: ${{ inputs.source_environment_url }}
+          TENANT_ID:       ${{ secrets.TENANT_ID }}
+          CLIENT_ID:       ${{ secrets.CLIENT_ID }}
+          CLIENT_SECRET:   ${{ secrets.CLIENT_SECRET }}
+        run: |
+          ./scripts/Export-SecurityRoles.ps1 `
+            -EnvironmentUrl "$env:ENVIRONMENT_URL" `
+            -TenantId       "$env:TENANT_ID" `
+            -ClientId       "$env:CLIENT_ID" `
+            -ClientSecret   "$env:CLIENT_SECRET" `
+            -OutputPath     "./output"
+
+      - name: Upload export artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-role-export
+          path: ./output/
+          retention-days: 30
+
+      - name: Import security roles into target environment
+        shell: pwsh
+        env:
+          ENVIRONMENT_URL: ${{ inputs.target_environment_url }}
+          TENANT_ID:       ${{ secrets.TENANT_ID }}
+          CLIENT_ID:       ${{ secrets.CLIENT_ID }}
+          CLIENT_SECRET:   ${{ secrets.CLIENT_SECRET }}
+          WHAT_IF:         ${{ inputs.whatif }}
+        run: |
+          $params = @{
+            EnvironmentUrl = $env:ENVIRONMENT_URL
+            TenantId       = $env:TENANT_ID
+            ClientId       = $env:CLIENT_ID
+            ClientSecret   = $env:CLIENT_SECRET
+            InputPath      = "./output"
+          }
+          if ($env:WHAT_IF -eq 'true') {
+            ./scripts/Import-SecurityRoles.ps1 @params -WhatIf
+          } else {
+            ./scripts/Import-SecurityRoles.ps1 @params
+          }
