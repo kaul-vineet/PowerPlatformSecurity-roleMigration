@@ -223,13 +223,23 @@ if ($existingResp.value.Count -gt 0) {
             "businessunitid@odata.bind" = "/businessunits($rootBuId)"
         } | ConvertTo-Json
 
-        $createResp = Invoke-DataverseRequest `
+        Invoke-DataverseRequest `
             -Uri     "$TargetUrl/api/data/v9.2/roles" `
             -Method  POST `
             -Headers $tgtHeaders `
-            -Body    $roleBody
+            -Body    $roleBody | Out-Null
 
-        $newRoleId  = $createResp.roleid
+        # POST returns 204 No Content - re-query to get the new role ID
+        $createdResp = Invoke-DataverseRequest `
+            -Uri     "$TargetUrl/api/data/v9.2/roles?`$filter=name eq '$encodedName' and _parentroleid_value eq null&`$select=roleid&`$top=1" `
+            -Headers $tgtHeaders
+
+        if ($createdResp.value.Count -eq 0) {
+            Write-Log "Role creation appeared to succeed but role not found in target. Aborting." "ERROR"
+            exit 1
+        }
+
+        $newRoleId = $createdResp.value[0].roleid
         Write-Log "Role created in target. ID: $newRoleId"
     }
 }
