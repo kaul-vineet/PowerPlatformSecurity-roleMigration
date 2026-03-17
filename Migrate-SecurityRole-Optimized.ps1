@@ -8,12 +8,17 @@
 # =============================================================================
 
 # -- Parameters ----------------------------------------------------------------
-$SourceUrl = "https://org43f5b729.crm.dynamics.com"
-$TargetUrl = "https://org7fe55246.crm.dynamics.com"
 $RoleName  = "System Customizer - Custom"
 $DryRun    = $false
 
 # -- Helpers -------------------------------------------------------------------
+function Normalize-Url {
+    param([string]$Url)
+    $Url = $Url.Trim().TrimEnd('/')
+    if ($Url -notmatch '^https://') { $Url = "https://$Url" }
+    return $Url
+}
+
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
     $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
@@ -137,189 +142,324 @@ function Show-PrivilegeTable {
     Write-Host ($rows | Format-Table -AutoSize | Out-String)
 }
 
-# -- Main ----------------------------------------------------------------------
-$startTime = Get-Date
-Write-Log "========================================================"
-Write-Log "Security Role Migration"
-Write-Log "Source : $SourceUrl"
-Write-Log "Target : $TargetUrl"
-Write-Log "Role   : $RoleName"
-Write-Log "DryRun : $DryRun"
-Write-Log "========================================================"
-
-# -- Step 1: Authenticate ------------------------------------------------------
-$sourceToken = Get-Token -ResourceUrl $SourceUrl
-$targetToken = Get-Token -ResourceUrl $TargetUrl
-$srcHeaders  = Build-Headers -Token $sourceToken
-$tgtHeaders  = Build-Headers -Token $targetToken
-Write-Log "Authentication successful."
-
-# -- Step 2: Fetch role from source --------------------------------------------
-Write-Log "Looking up role '$RoleName' in source..."
-$encodedName = [Uri]::EscapeDataString($RoleName)
-
-$roleResp = Invoke-DataverseRequest `
-    -Uri     "$SourceUrl/api/data/v9.2/roles?`$filter=name eq '$encodedName' and _parentroleid_value eq null&`$select=roleid,name&`$top=1" `
-    -Headers $srcHeaders
-
-if ($roleResp.value.Count -eq 0) {
-    Write-Log "Role '$RoleName' not found in source. Check the name is exact (case-sensitive)." "ERROR"
+# -- Tenant check --------------------------------------------------------------
+Write-Host ""
+$accountJson = az account show 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[ERROR] Not logged in to Azure CLI. Run: az login --tenant <tenantId>" -ForegroundColor Red
     exit 1
 }
+$account = $accountJson | ConvertFrom-Json
+Write-Host "Logged in as : $($account.user.name)"
+Write-Host "Tenant ID    : $($account.tenantId)"
+Write-Host "Tenant Name  : $($account.tenantDisplayName)"
+Write-Host ""
+$confirm = Read-Host "Is this the correct tenant? (Y/N)"
+if ($confirm -notmatch '^[Yy]$') {
+    Write-Host "Please run: az login --tenant <your-tenant-id>" -ForegroundColor Yellow
+    exit 0
+}
 
-$sourceRoleId = $roleResp.value[0].roleid
-Write-Log "Found role: '$($roleResp.value[0].name)' | ID: $sourceRoleId"
+# -- Menu ----------------------------------------------------------------------
+Write-Host ""
+Write-Host "Power Platform Tools"
+Write-Host "===================="
+Write-Host "  [1] Migrate security role"
+Write-Host "  [2] View and download agent usage report"
+Write-Host ""
+$choice = Read-Host "Enter choice (1 or 2)"
 
-# -- Step 3: Fetch privileges with depth from source ---------------------------
-Write-Log "Fetching privileges from source role..."
+# ==============================================================================
+# Option 2: Agent Usage Report
+# ==============================================================================
+if ($choice -eq "2") {
 
-$retrieveResp   = Invoke-DataverseRequest `
-    -Uri     "$SourceUrl/api/data/v9.2/RetrieveRolePrivilegesRole(RoleId=$sourceRoleId)" `
-    -Headers $srcHeaders
+    $SourceUrl = Normalize-Url (Read-Host "Enter source environment URL (e.g. https://orgXXXXX.crm.dynamics.com)")
+    $daysInput = Read-Host "Enter number of days to report on (e.g. 7 for last 7 days)"
+    $days      = [int]$daysInput
 
-$rolePrivileges = $retrieveResp.RolePrivileges
-Write-Log "Found $($rolePrivileges.Count) privilege(s)."
+    $startTime = Get-Date
+    Write-Log "========================================================"
+    Write-Log "Agent Usage Report"
+    Write-Log "Environment : $SourceUrl"
+    Write-Log "Period      : Last $days day(s) from today"
+    Write-Log "========================================================"
 
-$depthSummary = $rolePrivileges | Group-Object -Property Depth | Select-Object Name, Count
-Write-Log "Depth breakdown:"
-$depthSummary | ForEach-Object { Write-Log "  $($_.Name): $($_.Count) privilege(s)" }
+    # -- Authenticate to source ------------------------------------------------
+    $sourceToken = Get-Token -ResourceUrl $SourceUrl
+    $srcHeaders  = Build-Headers -Token $sourceToken
+    Write-Log "Authentication successful."
 
-Write-Log "Source privileges (grouped by table):"
-Show-PrivilegeTable -Privileges $rolePrivileges
+    $since = (Get-Date).AddDays(-$days).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
-# -- Step 4: Pre-fetch ALL privileges from target into hashtable ---------------
-# ✅ Optimisation 1: 1 API call instead of 1 per privilege
-$targetPrivLookup = Get-AllPrivileges -BaseUrl $TargetUrl -Headers $tgtHeaders
+    # ==========================================================================
+    # Table 1: msdyn_aievents
+    # ==========================================================================
+    Write-Log "--- Table 1: msdyn_aievents ---"
+    $aiRecords = [System.Collections.Generic.List[object]]::new()
+    $uri = "$SourceUrl/api/data/v9.2/msdyn_aievents?`$filter=createdon ge $since and msdyn_quicktest eq false&`$select=msdyn_creditconsumed,_msdyn_aimodelid_value,msdyn_eventdata,createdon&`$orderby=createdon desc"
+    do {
+        $resp = Invoke-DataverseRequest -Uri $uri -Headers $srcHeaders
+        foreach ($r in $resp.value) { $aiRecords.Add($r) }
+        $uri = $resp.'@odata.nextLink'
+    } while ($uri)
+    Write-Log "Retrieved $($aiRecords.Count) record(s)."
 
-# -- Step 5: Get root Business Unit in target ----------------------------------
-Write-Log "Fetching root Business Unit in target..."
+    $aiDisplay = $aiRecords | ForEach-Object {
+        $ev = $null
+        if ($_.msdyn_eventdata) { try { $ev = $_.msdyn_eventdata | ConvertFrom-Json } catch {} }
+        [PSCustomObject]@{
+            CreatedOn      = $_.createdon
+            CreditConsumed = $_.msdyn_creditconsumed
+            AIModelId      = $_.msdyn_aimodelidname
+            FeatureName    = $ev.messageConsumption.featureName
+            Units          = $ev.messageConsumption.units
+            Consumption    = $ev.messageConsumption.consumption
+            ConsumptionSrc = $ev.consumptionSource
+            PartnerSource  = $ev.partnerSource
+            ResourceName   = if ($ev.resourceName)  { $ev.resourceName }  else { "" }
+            LLMModelName   = if ($ev.llmModelName)  { $ev.llmModelName }  else { "" }
+        }
+    }
+    $aiTable = if ($aiDisplay) { $aiDisplay } else {
+        [PSCustomObject]@{ CreatedOn = ""; CreditConsumed = ""; AIModelId = ""; FeatureName = ""; Units = ""; Consumption = ""; ConsumptionSrc = ""; PartnerSource = ""; ResourceName = ""; LLMModelName = "" }
+    }
+    Write-Host ""
+    Write-Host "=== AI Events (msdyn_aievents) ==="
+    Write-Host ($aiTable | Format-Table -AutoSize | Out-String)
 
-$buResp     = Invoke-DataverseRequest `
-    -Uri     "$TargetUrl/api/data/v9.2/businessunits?`$filter=_parentbusinessunitid_value eq null&`$select=businessunitid,name" `
-    -Headers $tgtHeaders
+    $aiCsvPath = ".\aievents-report-$timestamp.csv"
+    $aiDisplay | Export-Csv -Path $aiCsvPath -NoTypeInformation -Encoding UTF8
+    Write-Log "AI Events report saved to: $aiCsvPath"
 
-$rootBuId   = $buResp.value[0].businessunitid
-$rootBuName = $buResp.value[0].name
-Write-Log "Root BU: '$rootBuName' | ID: $rootBuId"
+    # ==========================================================================
+    # Table 2: cat_agentusagehistories
+    # ==========================================================================
+    Write-Log "--- Table 2: cat_agentusagehistories ---"
+    $usageRecords = [System.Collections.Generic.List[object]]::new()
+    $uri = "$SourceUrl/api/data/v9.2/cat_agentusagehistories?`$filter=cat_usagedate ge $since&`$select=cat_agentid,cat_featurename,cat_usagedate,cat_billedcopilotcredits,cat_nonbilledcopilotcredits&`$orderby=cat_usagedate desc"
+    do {
+        $resp = Invoke-DataverseRequest -Uri $uri -Headers $srcHeaders
+        foreach ($r in $resp.value) { $usageRecords.Add($r) }
+        $uri = $resp.'@odata.nextLink'
+    } while ($uri)
+    Write-Log "Retrieved $($usageRecords.Count) record(s)."
 
-# -- Step 6: Create or reuse role in target ------------------------------------
-Write-Log "Checking if role '$RoleName' already exists in target..."
+    $usageDisplay = $usageRecords | Select-Object `
+        @{N="AgentID";          E={$_.cat_agentid}},
+        @{N="FeatureName";      E={$_.cat_featurename}},
+        @{N="UsageDate";        E={$_.cat_usagedate}},
+        @{N="BilledCredits";    E={$_.cat_billedcopilotcredits}},
+        @{N="NonBilledCredits"; E={$_.cat_nonbilledcopilotcredits}}
 
-$existingResp = Invoke-DataverseRequest `
-    -Uri     "$TargetUrl/api/data/v9.2/roles?`$filter=name eq '$encodedName' and _parentroleid_value eq null&`$select=roleid&`$top=1" `
-    -Headers $tgtHeaders
+    $usageTable = if ($usageDisplay) { $usageDisplay } else {
+        [PSCustomObject]@{ AgentID = ""; FeatureName = ""; UsageDate = ""; BilledCredits = ""; NonBilledCredits = "" }
+    }
+    Write-Host "=== Agent Usage History (cat_agentusagehistories) ==="
+    Write-Host ($usageTable | Format-Table -AutoSize | Out-String)
 
-if ($existingResp.value.Count -gt 0) {
-    $newRoleId = $existingResp.value[0].roleid
-    Write-Log "Role already exists in target (ID: $newRoleId). Privileges will be updated."
+    $usageCsvPath = ".\usagehistory-report-$timestamp.csv"
+    $usageDisplay | Export-Csv -Path $usageCsvPath -NoTypeInformation -Encoding UTF8
+    Write-Log "Agent Usage History report saved to: $usageCsvPath"
+
+    $elapsed = (Get-Date) - $startTime
+    Write-Log "========================================================"
+    Write-Log "Done. Duration: $([math]::Round($elapsed.TotalSeconds, 1)) seconds"
+    Write-Log "========================================================"
+
+# ==============================================================================
+# Option 1: Migrate Security Role
+# ==============================================================================
 } else {
-    if ($DryRun) {
-        Write-Log "[DRY RUN] Would create role '$RoleName' in target."
-        $newRoleId = "dry-run-id"
+
+    $SourceUrl = Normalize-Url (Read-Host "Enter source environment URL (e.g. https://orgXXXXX.crm.dynamics.com)")
+    $TargetUrl = Normalize-Url (Read-Host "Enter target environment URL (e.g. https://orgXXXXX.crm.dynamics.com)")
+
+    $startTime = Get-Date
+    Write-Log "========================================================"
+    Write-Log "Security Role Migration"
+    Write-Log "Source : $SourceUrl"
+    Write-Log "Target : $TargetUrl"
+    Write-Log "Role   : $RoleName"
+    Write-Log "DryRun : $DryRun"
+    Write-Log "========================================================"
+
+    # -- Step 1: Authenticate --------------------------------------------------
+    $sourceToken = Get-Token -ResourceUrl $SourceUrl
+    $targetToken = Get-Token -ResourceUrl $TargetUrl
+    $srcHeaders  = Build-Headers -Token $sourceToken
+    $tgtHeaders  = Build-Headers -Token $targetToken
+    Write-Log "Authentication successful."
+
+    # -- Step 2: Fetch role from source ----------------------------------------
+    Write-Log "Looking up role '$RoleName' in source..."
+    $encodedName = [Uri]::EscapeDataString($RoleName)
+
+    $roleResp = Invoke-DataverseRequest `
+        -Uri     "$SourceUrl/api/data/v9.2/roles?`$filter=name eq '$encodedName' and _parentroleid_value eq null&`$select=roleid,name&`$top=1" `
+        -Headers $srcHeaders
+
+    if ($roleResp.value.Count -eq 0) {
+        Write-Log "Role '$RoleName' not found in source. Check the name is exact (case-sensitive)." "ERROR"
+        exit 1
+    }
+
+    $sourceRoleId = $roleResp.value[0].roleid
+    Write-Log "Found role: '$($roleResp.value[0].name)' | ID: $sourceRoleId"
+
+    # -- Step 3: Fetch privileges with depth from source -----------------------
+    Write-Log "Fetching privileges from source role..."
+
+    $retrieveResp   = Invoke-DataverseRequest `
+        -Uri     "$SourceUrl/api/data/v9.2/RetrieveRolePrivilegesRole(RoleId=$sourceRoleId)" `
+        -Headers $srcHeaders
+
+    $rolePrivileges = $retrieveResp.RolePrivileges
+    Write-Log "Found $($rolePrivileges.Count) privilege(s)."
+
+    $depthSummary = $rolePrivileges | Group-Object -Property Depth | Select-Object Name, Count
+    Write-Log "Depth breakdown:"
+    $depthSummary | ForEach-Object { Write-Log "  $($_.Name): $($_.Count) privilege(s)" }
+
+    Write-Log "Source privileges (grouped by table):"
+    Show-PrivilegeTable -Privileges $rolePrivileges
+
+    # -- Step 4: Pre-fetch ALL privileges from target into hashtable -----------
+    # ✅ Optimisation 1: 1 API call instead of 1 per privilege
+    $targetPrivLookup = Get-AllPrivileges -BaseUrl $TargetUrl -Headers $tgtHeaders
+
+    # -- Step 5: Get root Business Unit in target ------------------------------
+    Write-Log "Fetching root Business Unit in target..."
+
+    $buResp     = Invoke-DataverseRequest `
+        -Uri     "$TargetUrl/api/data/v9.2/businessunits?`$filter=_parentbusinessunitid_value eq null&`$select=businessunitid,name" `
+        -Headers $tgtHeaders
+
+    $rootBuId   = $buResp.value[0].businessunitid
+    $rootBuName = $buResp.value[0].name
+    Write-Log "Root BU: '$rootBuName' | ID: $rootBuId"
+
+    # -- Step 6: Create or reuse role in target --------------------------------
+    Write-Log "Checking if role '$RoleName' already exists in target..."
+
+    $existingResp = Invoke-DataverseRequest `
+        -Uri     "$TargetUrl/api/data/v9.2/roles?`$filter=name eq '$encodedName' and _parentroleid_value eq null&`$select=roleid&`$top=1" `
+        -Headers $tgtHeaders
+
+    if ($existingResp.value.Count -gt 0) {
+        $newRoleId = $existingResp.value[0].roleid
+        Write-Log "Role already exists in target (ID: $newRoleId). Privileges will be updated."
     } else {
-        Write-Log "Creating role '$RoleName' in target..."
-        $roleBody   = @{
-            name                        = $RoleName
-            "businessunitid@odata.bind" = "/businessunits($rootBuId)"
-        } | ConvertTo-Json
+        if ($DryRun) {
+            Write-Log "[DRY RUN] Would create role '$RoleName' in target."
+            $newRoleId = "dry-run-id"
+        } else {
+            Write-Log "Creating role '$RoleName' in target..."
+            $roleBody   = @{
+                name                        = $RoleName
+                "businessunitid@odata.bind" = "/businessunits($rootBuId)"
+            } | ConvertTo-Json
 
-        Invoke-DataverseRequest `
-            -Uri     "$TargetUrl/api/data/v9.2/roles" `
-            -Method  POST `
-            -Headers $tgtHeaders `
-            -Body    $roleBody | Out-Null
+            Invoke-DataverseRequest `
+                -Uri     "$TargetUrl/api/data/v9.2/roles" `
+                -Method  POST `
+                -Headers $tgtHeaders `
+                -Body    $roleBody | Out-Null
 
-        # POST returns 204 No Content - re-query to get the new role ID
-        $createdResp = Invoke-DataverseRequest `
-            -Uri     "$TargetUrl/api/data/v9.2/roles?`$filter=name eq '$encodedName' and _parentroleid_value eq null&`$select=roleid&`$top=1" `
-            -Headers $tgtHeaders
+            # POST returns 204 No Content - re-query to get the new role ID
+            $createdResp = Invoke-DataverseRequest `
+                -Uri     "$TargetUrl/api/data/v9.2/roles?`$filter=name eq '$encodedName' and _parentroleid_value eq null&`$select=roleid&`$top=1" `
+                -Headers $tgtHeaders
 
-        if ($createdResp.value.Count -eq 0) {
-            Write-Log "Role creation appeared to succeed but role not found in target. Aborting." "ERROR"
-            exit 1
+            if ($createdResp.value.Count -eq 0) {
+                Write-Log "Role creation appeared to succeed but role not found in target. Aborting." "ERROR"
+                exit 1
+            }
+
+            $newRoleId = $createdResp.value[0].roleid
+            Write-Log "Role created in target. ID: $newRoleId"
+        }
+    }
+
+    # -- Step 7: Build privilege batch using cached lookup ---------------------
+    Write-Log "Building privilege batch from cache..."
+
+    $batchPrivileges = @()
+    $skippedNames    = @()
+    $skipCount       = 0
+    $appliedPrivs    = @()
+
+    foreach ($rp in $rolePrivileges) {
+        $depthStr = $rp.Depth
+
+        if ($depthStr -eq "None") {
+            $skipCount++
+            continue
         }
 
-        $newRoleId = $createdResp.value[0].roleid
-        Write-Log "Role created in target. ID: $newRoleId"
-    }
-}
+        # ✅ Optimisation 1: hashtable lookup - no API call
+        $targetPrivId = $targetPrivLookup[$rp.PrivilegeName]
 
-# -- Step 7: Build privilege batch using cached lookup -------------------------
-Write-Log "Building privilege batch from cache..."
+        if (-not $targetPrivId) {
+            Write-Log "Privilege '$($rp.PrivilegeName)' not found in target. Skipping." "WARN"
+            $skippedNames += $rp.PrivilegeName
+            $skipCount++
+            continue
+        }
 
-$batchPrivileges = @()
-$skippedNames    = @()
-$skipCount       = 0
-$appliedPrivs    = @()
-
-foreach ($rp in $rolePrivileges) {
-    $depthStr = $rp.Depth
-
-    if ($depthStr -eq "None") {
-        $skipCount++
-        continue
+        $batchPrivileges += @{ PrivilegeId = $targetPrivId; Depth = $depthStr }
+        $appliedPrivs    += $rp
     }
 
-    # ✅ Optimisation 1: hashtable lookup - no API call
-    $targetPrivId = $targetPrivLookup[$rp.PrivilegeName]
+    Write-Log "Batch ready: $($batchPrivileges.Count) privilege(s) to apply."
 
-    if (-not $targetPrivId) {
-        Write-Log "Privilege '$($rp.PrivilegeName)' not found in target. Skipping." "WARN"
-        $skippedNames += $rp.PrivilegeName
-        $skipCount++
-        continue
+    # -- Step 8: Apply all privileges in ONE API call --------------------------
+    # ✅ Optimisation 2: single POST instead of 1 per privilege
+    if ($DryRun) {
+        Write-Log "[DRY RUN] Would apply $($batchPrivileges.Count) privilege(s) in a single batch call."
+    } else {
+        if ($batchPrivileges.Count -gt 0) {
+            Write-Log "Applying all privileges in one batch call..."
+
+            $privBody = @{ Privileges = $batchPrivileges } | ConvertTo-Json -Depth 5
+
+            Invoke-DataverseRequest `
+                -Uri     "$TargetUrl/api/data/v9.2/roles($newRoleId)/Microsoft.Dynamics.CRM.AddPrivilegesRole" `
+                -Method  POST `
+                -Headers $tgtHeaders `
+                -Body    $privBody | Out-Null
+
+            Write-Log "Batch applied successfully."
+        }
     }
 
-    $batchPrivileges += @{ PrivilegeId = $targetPrivId; Depth = $depthStr }
-    $appliedPrivs    += $rp
-}
+    # -- Summary ---------------------------------------------------------------
+    $elapsed = (Get-Date) - $startTime
 
-Write-Log "Batch ready: $($batchPrivileges.Count) privilege(s) to apply."
+    Write-Log "========================================================"
+    Write-Log "Migration complete."
+    Write-Log "  Applied  : $($appliedPrivs.Count)"
+    Write-Log "  Skipped  : $skipCount (None depth or not found in target)"
+    Write-Log "  Errors   : 0"
+    Write-Log "  Duration : $([math]::Round($elapsed.TotalSeconds, 1)) seconds"
 
-# -- Step 8: Apply all privileges in ONE API call ------------------------------
-# ✅ Optimisation 2: single POST instead of 1 per privilege
-if ($DryRun) {
-    Write-Log "[DRY RUN] Would apply $($batchPrivileges.Count) privilege(s) in a single batch call."
-} else {
-    if ($batchPrivileges.Count -gt 0) {
-        Write-Log "Applying all privileges in one batch call..."
-
-        $privBody = @{ Privileges = $batchPrivileges } | ConvertTo-Json -Depth 5
-
-        Invoke-DataverseRequest `
-            -Uri     "$TargetUrl/api/data/v9.2/roles($newRoleId)/Microsoft.Dynamics.CRM.AddPrivilegesRole" `
-            -Method  POST `
-            -Headers $tgtHeaders `
-            -Body    $privBody | Out-Null
-
-        Write-Log "Batch applied successfully."
+    if ($skippedNames.Count -gt 0) {
+        Write-Log "Privileges not found in target (table may not exist there):"
+        $skippedNames | ForEach-Object { Write-Log "  - $_" }
     }
+
+    if ($appliedPrivs.Count -gt 0) {
+        $label = if ($DryRun) { "Privileges that WOULD be applied (grouped by table):" } else { "Privileges applied (grouped by table):" }
+        Write-Log $label
+        Show-PrivilegeTable -Privileges $appliedPrivs
+    }
+
+    if ($DryRun) {
+        Write-Log ""
+        Write-Log "** DRY RUN - no changes were made to target **"
+        Write-Log "** Set DryRun = false to run the live migration **"
+    }
+    Write-Log "========================================================"
+
 }
-
-# -- Summary -------------------------------------------------------------------
-$elapsed = (Get-Date) - $startTime
-
-Write-Log "========================================================"
-Write-Log "Migration complete."
-Write-Log "  Applied  : $($appliedPrivs.Count)"
-Write-Log "  Skipped  : $skipCount (None depth or not found in target)"
-Write-Log "  Errors   : 0"
-Write-Log "  Duration : $([math]::Round($elapsed.TotalSeconds, 1)) seconds"
-
-if ($skippedNames.Count -gt 0) {
-    Write-Log "Privileges not found in target (table may not exist there):"
-    $skippedNames | ForEach-Object { Write-Log "  - $_" }
-}
-
-if ($appliedPrivs.Count -gt 0) {
-    $label = if ($DryRun) { "Privileges that WOULD be applied (grouped by table):" } else { "Privileges applied (grouped by table):" }
-    Write-Log $label
-    Show-PrivilegeTable -Privileges $appliedPrivs
-}
-
-if ($DryRun) {
-    Write-Log ""
-    Write-Log "** DRY RUN - no changes were made to target **"
-    Write-Log "** Set DryRun = false to run the live migration **"
-}
-Write-Log "========================================================"
